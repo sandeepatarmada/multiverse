@@ -108,9 +108,16 @@ cmd_start() {
 
 cmd_stop() {
   log "Stopping model servers..."
-  vssh "tmux kill-session -t serve_gpt 2>/dev/null; true"
-  vssh "tmux kill-session -t serve_hyp 2>/dev/null; true"
-  vssh "pkill -f 'vllm.entrypoints.openai.api_server' 2>/dev/null; true"
+  local ip; ip=$(vm_ip)
+  if [[ -n "$ip" ]]; then
+    ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i "$VM_KEY" ubuntu@"$ip" \
+      "tmux kill-session -t serve_gpt 2>/dev/null; \
+       tmux kill-session -t serve_hyp 2>/dev/null; \
+       pkill -f 'vllm.entrypoints.openai.api_server' 2>/dev/null; true" \
+      2>/dev/null || log "  VM not reachable via SSH — skipping graceful server stop."
+  else
+    log "  VM IP not found — skipping graceful server stop."
+  fi
 
   log "Shutting down VM..."
   if vm_running; then
