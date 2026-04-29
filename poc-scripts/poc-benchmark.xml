@@ -1,0 +1,109 @@
+<!--
+  libvirt domain XML for poc-benchmark VM.
+  SeaBIOS + VFIO passthrough of all 4 H100s.
+  pci-hole64-size=2T injected via qemu:commandline so SeaBIOS can
+  allocate 128 GB BARs for each H100 (OVMF cannot do this).
+-->
+<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
+  <name>poc-benchmark</name>
+  <memory unit='MiB'>131072</memory>
+  <vcpu placement='static'>48</vcpu>
+
+  <os>
+    <type arch='x86_64' machine='pc-q35-6.2'>hvm</type>
+    <!-- SeaBIOS: handles 128 GB BARs in the 2 TB MMIO hole. OVMF cannot. -->
+    <loader readonly='yes' type='rom'>/usr/share/seabios/bios-256k.bin</loader>
+  </os>
+
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+
+  <cpu mode='host-passthrough' check='none' migratable='on'/>
+
+  <clock offset='utc'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+  </clock>
+
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+
+    <!-- Root disk -->
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='none' io='native'/>
+      <source file='/mnt/kvm/poc/benchmark-vm.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+
+    <!-- Cloud-init seed -->
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/mnt/kvm/poc/cloud-init.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>
+
+    <!-- Network on virbr0 (libvirt default) -->
+    <interface type='network'>
+      <mac address='52:54:00:3e:20:bb'/>
+      <source network='default'/>
+      <model type='virtio'/>
+    </interface>
+
+    <!-- H100 #0: 0000:4e:00.0 (IOMMU group 45) -->
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x4e' slot='0x00' function='0x0'/>
+      </source>
+      <rom bar='off'/>
+    </hostdev>
+
+    <!-- H100 #1: 0000:5f:00.0 (IOMMU group 59) -->
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x5f' slot='0x00' function='0x0'/>
+      </source>
+      <rom bar='off'/>
+    </hostdev>
+
+    <!-- H100 #2: 0000:cb:00.0 (IOMMU group 260) -->
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0xcb' slot='0x00' function='0x0'/>
+      </source>
+      <rom bar='off'/>
+    </hostdev>
+
+    <!-- H100 #3: 0000:db:00.0 (IOMMU group 273) -->
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0xdb' slot='0x00' function='0x0'/>
+      </source>
+      <rom bar='off'/>
+    </hostdev>
+
+    <!-- Serial console to log file -->
+    <serial type='file'>
+      <source path='/mnt/kvm/poc/logs/vm-serial.log' append='on'/>
+      <target type='isa-serial' port='0'/>
+    </serial>
+    <console type='file'>
+      <source path='/mnt/kvm/poc/logs/vm-serial.log' append='on'/>
+      <target type='serial' port='0'/>
+    </console>
+  </devices>
+
+  <!-- Required: tell SeaBIOS to use a 2 TB MMIO hole so 4×128 GB BARs fit -->
+  <qemu:commandline>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='q35-pcihost.pci-hole64-size=2T'/>
+  </qemu:commandline>
+</domain>
