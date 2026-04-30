@@ -20,6 +20,7 @@ MODELS = {
     "gpt-oss-120b": {
         "url":          "http://127.0.0.1:8001/v1",
         "model_path":   "/mnt/kvm/poc/models/gpt-oss-120b",
+        "serve_log":    "/mnt/kvm/poc/logs/serve-gpt-oss.log",
         "params_b":     120,
         "gpu_indices":  [0, 1],
         "quantization": "none (bf16)",
@@ -27,6 +28,7 @@ MODELS = {
     "hypernova-60b": {
         "url":          "http://127.0.0.1:8002/v1",
         "model_path":   "/mnt/kvm/poc/models/hypernova-60b",
+        "serve_log":    "/mnt/kvm/poc/logs/serve-hypernova.log",
         "params_b":     60,
         "gpu_indices":  [2, 3],
         "quantization": "MXFP4 (microscaling block-fp4)",
@@ -163,8 +165,8 @@ def get_disk_gb(path):
     except Exception:
         return None
 
-def get_vram_gb(gpu_indices):
-    """VRAM currently used (GB) across the given GPU indices."""
+def get_vram_total_gb(gpu_indices):
+    """Total VRAM currently used (GB) across the given GPU indices."""
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,memory.used",
@@ -178,6 +180,19 @@ def get_vram_gb(gpu_indices):
         return round(total_mib / 1024, 1)
     except Exception:
         return None
+
+def get_weight_vram_gb(serve_log):
+    """Parse vLLM serve log for 'Model loading took X GiB' — weight-only VRAM per GPU × 2."""
+    try:
+        text = open(serve_log).read()
+        import re
+        m = re.search(r"Model loading took ([\d.]+) GiB", text)
+        if m:
+            per_gpu = float(m.group(1))
+            return round(per_gpu * 2, 1)   # tensor-parallel-size 2
+    except Exception:
+        pass
+    return None
 
 def call_model(base_url, messages, tools, model_name="model", timeout=120):
     payload = {
@@ -228,13 +243,22 @@ def benchmark_model(label, cfg):
     print(f"  {label}  |  {cfg['params_b']}B params  |  {cfg['quantization']}")
     print(f"{'='*60}")
 
-    model_name = get_model_name(base_url)
-    disk_gb    = get_disk_gb(cfg["model_path"])
-    vram_gb    = get_vram_gb(cfg["gpu_indices"])
+    model_name    = get_model_name(base_url)
+    disk_gb       = get_disk_gb(cfg["model_path"])
+    vram_total_gb = get_vram_total_gb(cfg["gpu_indices"])
+    vram_weights_gb = get_weight_vram_gb(cfg["serve_log"])
+    vram_kv_gb    = (round(vram_total_gb - vram_weights_gb, 1)
+                     if vram_total_gb is not None and vram_weights_gb is not None
+                     else None)
 
     print(f"  model_id : {model_name}")
     print(f"  disk     : {disk_gb:.1f} GB" if disk_gb is not None else "  disk     : n/a")
-    print(f"  VRAM     : {vram_gb:.1f} GB  (GPUs {cfg['gpu_indices']})" if vram_gb is not None else "  VRAM     : n/a")
+    if vram_weights_gb is not None:
+        print(f"  VRAM     : {vram_total_gb:.1f} GB total  "
+              f"(weights {vram_weights_gb:.1f} GB  +  KV cache {vram_kv_gb:.1f} GB)  "
+              f"GPUs {cfg['gpu_indices']}")
+    else:
+        print(f"  VRAM     : {vram_total_gb:.1f} GB" if vram_total_gb is not None else "  VRAM     : n/a")
     print()
 
     results, by_cat = [], {}
@@ -272,10 +296,12 @@ def benchmark_model(label, cfg):
         "model_id":     model_name,
         "quantization": cfg["quantization"],
         "model_metadata": {
-            "params_b":    cfg["params_b"],
-            "disk_gb":     disk_gb,
-            "vram_gb":     vram_gb,
-            "gpu_indices": cfg["gpu_indices"],
+            "params_b":         cfg["params_b"],
+            "disk_gb":          disk_gb,
+            "vram_total_gb":    vram_total_gb,
+            "vram_weights_gb":  vram_weights_gb,
+            "vram_kv_cache_gb": vram_kv_gb,
+            "gpu_indices":      cfg["gpu_indices"],
         },
         "results":     results,
         "by_cat":      by_cat,
@@ -331,10 +357,13 @@ def compression_table(all_results):
         v_gb  = meta.get("vram_gb")
         tps16 = econ.get(16, {}).get("tps")
 
+        vram_w = meta.get("vram_weights_gb")
+        vram_kv = meta.get("vram_kv_cache_gb")
         rows[lbl] = {
             "params_b":           p_b,
             "disk_gb":            d_gb,
-            "vram_gb":            v_gb,
+            "vram_weights_gb":    vram_w,
+            "vram_kv_cache_gb":   vram_kv,
             "accuracy_pct":       round(acc, 1),
             "tps_c16":            round(tps16, 1)          if tps16            else None,
             "acc_per_10b_params": round(acc / (p_b / 10), 2) if p_b            else None,
@@ -362,7 +391,9 @@ def compression_table(all_results):
     metrics = [
         ("Parameters",          "params_b",           True,  lambda v: f"{v}B"),
         ("Disk size",           "disk_gb",             False, lambda v: f"{v:.1f} GB"),
-        ("VRAM used",           "vram_gb",             False, lambda v: f"{v:.1f} GB"),
+        ("── VRAM ──",          None,                  True,  lambda v: ""),
+        ("  Model weights",     "vram_weights_gb",     False, lambda v: f"{v:.1f} GB"),
+        ("  KV cache (rest)",   "vram_kv_cache_gb",    True,  lambda v: f"{v:.1f} GB"),
         ("── Capability ──",    None,                  True,  lambda v: ""),
         ("Accuracy",            "accuracy_pct",        True,  lambda v: f"{v:.1f}%"),
         ("── Throughput ──",    None,                  True,  lambda v: ""),
